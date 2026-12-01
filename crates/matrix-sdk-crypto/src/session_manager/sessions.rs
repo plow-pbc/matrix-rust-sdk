@@ -96,6 +96,11 @@ impl SessionManager {
         }
     }
 
+    /// The to-device requests waiting to be sent, unwedging dummies.
+    pub fn outgoing_to_device_requests(&self) -> Vec<OutgoingRequest> {
+        self.outgoing_to_device_requests.read().values().cloned().collect()
+    }
+
     /// Mark the outgoing request as sent.
     pub fn mark_outgoing_request_as_sent(&self, id: &TransactionId) {
         self.outgoing_to_device_requests.write().remove(id);
@@ -542,10 +547,6 @@ impl SessionManager {
 
                 self.key_request_machine.retry_keyshare(user_id, device_id);
 
-                if let Err(e) = self.check_if_unwedged(user_id, device_id).await {
-                    error!(?user_id, ?device_id, "Error while treating an unwedged device: {e:?}");
-                }
-
                 let session_info = SessionInfo {
                     session_id: session.session_id().to_owned(),
                     algorithm: session.algorithm().await,
@@ -560,6 +561,14 @@ impl SessionManager {
         store_transaction.commit().await?;
         self.store.save_changes(changes).await?;
         info!(sessions = ?new_sessions, "Established new Olm sessions");
+
+        for (user_id, devices) in &new_sessions {
+            for device_id in devices.keys() {
+                if let Err(e) = self.check_if_unwedged(user_id, device_id).await {
+                    error!(?user_id, ?device_id, "Error while treating an unwedged device: {e:?}");
+                }
+            }
+        }
 
         for (user, device_map) in new_sessions {
             if let Some(user_cache) = self.failed_devices.read().get(user) {
@@ -1020,6 +1029,65 @@ mod tests {
                 .unwrap()
                 .failure_count(alice_account.device_id())
                 .is_none()
+        );
+    }
+
+    #[async_test]
+    #[cfg(target_os = "linux")]
+    async fn test_unwedging_dummy_reaches_outgoing_requests() {
+        use ruma::{SecondsSinceUnixEpoch, time::SystemTime};
+
+        use crate::{OlmMachine, types::requests::AnyOutgoingRequest};
+
+        let machine = OlmMachine::new(user_id(), device_id()).await;
+        let manager = &machine.inner.session_manager;
+        let mut bob = bob_account();
+        let (_, mut session) = manager
+            .store
+            .with_transaction(async |tr| {
+                let account = tr.account().await.unwrap();
+                Ok(bob.create_session_for_test_helper(account).await)
+            })
+            .await
+            .unwrap();
+        let bob_device = DeviceData::from_account(&bob);
+        let time = SystemTime::now() - Duration::from_secs(3601);
+        session.creation_time = SecondsSinceUnixEpoch::from_system_time(time).unwrap();
+        manager.store.save_device_data(std::slice::from_ref(&bob_device)).await.unwrap();
+        manager.store.save_sessions(&[session]).await.unwrap();
+        manager
+            .mark_device_as_wedged(bob_device.user_id(), bob_device.curve25519_key().unwrap())
+            .await
+            .unwrap();
+
+        let (txn_id, _) =
+            machine.get_missing_sessions(iter::once(bob.user_id())).await.unwrap().unwrap();
+        bob.generate_one_time_keys(1);
+        let mut one_time_keys = BTreeMap::new();
+        one_time_keys
+            .entry(bob.user_id().to_owned())
+            .or_insert_with(BTreeMap::new)
+            .insert(bob.device_id().to_owned(), bob.signed_one_time_keys());
+        bob.mark_keys_as_published();
+        machine.mark_request_as_sent(&txn_id, &KeyClaimResponse::new(one_time_keys)).await.unwrap();
+
+        let to_bob: Vec<serde_json::Value> = machine
+            .outgoing_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r.request() {
+                AnyOutgoingRequest::ToDeviceRequest(t) => t.messages.get(bob.user_id()).map(|m| {
+                    serde_json::to_value(m.values().next().unwrap()).unwrap()
+                }),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(to_bob.len(), 1, "the unwedging m.dummy is handed out to be sent");
+        let bob_key = bob_device.curve25519_key().unwrap().to_base64();
+        assert_eq!(
+            to_bob[0]["ciphertext"][&bob_key]["type"], 0,
+            "it is a pre-key message: the new session, not the wedged one"
         );
     }
 }

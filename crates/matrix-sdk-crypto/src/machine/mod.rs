@@ -254,7 +254,7 @@ pub struct OlmMachineInner {
     /// without the need to create new keys.
     store: Store,
     /// A state machine that handles Olm sessions creation.
-    session_manager: SessionManager,
+    pub(crate) session_manager: SessionManager,
     /// A state machine that keeps track of our outbound group sessions.
     pub(crate) group_session_manager: GroupSessionManager,
     /// A state machine that is responsible to handle and keep track of SAS
@@ -679,6 +679,7 @@ impl OlmMachine {
 
         requests.append(&mut self.inner.verification_machine.outgoing_messages());
         requests.append(&mut self.inner.key_request_machine.outgoing_to_device_requests().await?);
+        requests.append(&mut self.inner.session_manager.outgoing_to_device_requests());
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         if let Some(signature_upload_request) =
